@@ -1,0 +1,70 @@
+{
+  "entity": {
+    "sensor": {
+      "firmware": {
+        "default": "mdi:chip"
+      }
+    },
+    "binary_sensor": {
+      "cloud": {
+        "default": "mdi:cloud"
+      },
+      "person": {
+        "default": "mdi:account-off-outline",
+        "state": {
+          "on": "mdi:account"
+        }
+      }
+    },
+    "switch": {
+      "motion_detection": {
+        "default": "mdi:motion-sensor"
+      },
+      "person_detection": {
+        "default": "mdi:human"
+      },
+      "tracking": {
+        "default": "mdi:crosshairs"
+      }
+    },
+    "select": {
+      "light": {
+        "default": "mdi:lightbulb"
+      },
+      "person_sensitivity": {
+        "default": "mdi:tune"
+      },
+      "tracking_sensitivity": {
+        "default": "mdi:tune"
+      }
+    },
+    "number": {
+      "light_brightness": {
+        "default": "mdi:brightness-6"
+      }
+    },
+    "button": {
+      "ptz_up": {
+        "default": "mdi:arrow-up"
+      },
+      "ptz_down": {
+        "default": "mdi:arrow-down"
+      },
+      "ptz_left": {
+        "default": "mdi:arrow-left"
+      },
+      "ptz_right": {
+        "default": "mdi:arrow-right"
+      },
+      "ptz_zoom_in": {
+        "default": "mdi:magnify-plus"
+      },
+      "ptz_zoom_out": {
+        "default": "mdi:magnify-minus"
+      },
+      "sync_time": {
+        "default": "mdi:clock-check"
+      }
+    }
+  }
+}

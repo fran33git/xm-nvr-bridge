@@ -1,0 +1,52 @@
+name: XM NVR Bridge
+version: "0.9.0"
+slug: xm_nvr_bridge
+description: Live video, sensors, controls and recordings of XiongMai / XMEye NVRs
+url: https://github.com/fran33git/xm-nvr-bridge
+image: ghcr.io/fran33git/xm-nvr-bridge
+arch:
+  - aarch64
+  - amd64
+startup: services
+services:
+  - mqtt:want
+discovery:
+  - xm_nvr_bridge
+# Closed by default: Home Assistant reaches the app through its internal network.
+ports:
+  8554/tcp: null
+  8099/tcp: null
+options:
+  nvr_host: null
+  nvr_port: 34567
+  nvr_username: null
+  nvr_password: null
+  # Empty: the cameras are read from the NVR.
+  cameras: []
+  # Off: the integration creates the entities.
+  mqtt_discovery: false
+  mqtt_controls: false
+  log_level: info
+schema:
+  nvr_host: str
+  nvr_port: port
+  nvr_username: str
+  nvr_password: password
+  cameras:
+    - name: match(^[a-z0-9][a-z0-9_-]{0,31}$)
+      channel: int(1,256)
+      stream: list(main|sub)?
+      transcode: bool?
+      ptz: bool?
+      ptz_invert: bool?
+  rtsp_username: str?
+  rtsp_password: password?
+  api_token: password?
+  mqtt_host: str?
+  mqtt_port: port?
+  mqtt_username: str?
+  mqtt_password: password?
+  mqtt_prefix: match(^[A-Za-z0-9_/-]+$)?
+  mqtt_discovery: bool
+  mqtt_controls: bool
+  log_level: list(debug|info|warning|error)

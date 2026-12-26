@@ -1,0 +1,218 @@
+"""A small XiongMai NVR simulator, for unit tests and for the container smoke test.
+
+Run it directly to serve a synthetic video: python tests/fake_nvr.py [port]
+"""
+
+from __future__ import annotations
+
+import json
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+HEADER = struct.Struct("<BB2xII2xHI")
+JPEG = b"\xff\xd8\xff\xe0" + b"picture" * 10 + b"\xff\xd9"
+PASSWORD_HASH = "S2fGqNFs"  # of "test"
+
+
+def i_frame(data: bytes, codec: int = 0x13, fps: int = 0x4C) -> bytes:
+    return b"\x00\x00\x01\xfc" + bytes([codec, fps, 0, 0]) + struct.pack("<II", 0, len(data)) + data
+
+
+def p_frame(data: bytes) -> bytes:
+    return b"\x00\x00\x01\xfd" + struct.pack("<I", len(data)) + data
+
+
+class Session(socketserver.BaseRequestHandler):
+    server: FakeNvr
+
+    def send(self, message: int, payload: bytes) -> None:
+        self.request.sendall(HEADER.pack(0xFF, 1, 7, 0, message, len(payload)) + payload)
+
+    def reply(self, message: int, **values: Any) -> None:
+        body = {"Ret": 100, "SessionID": "0x00000007", **values}
+        self.send(message + 1, json.dumps(body).encode() + b"\n\x00")
+
+    def read(self, size: int) -> bytes:
+        data = b""
+        while len(data) < size:
+            chunk = self.request.recv(size - len(data))
+            if not chunk:
+                raise ConnectionError
+            data += chunk
+        return data
+
+    def handle(self) -> None:
+        try:
+            while True:
+                *_, message, length = HEADER.unpack(self.read(HEADER.size))
+                body = json.loads(self.read(length).rstrip(b"\x00\n"))
+                self.server.requests.append((message, body))
+                self.dispatch(message, body)
+        except OSError:
+            pass
+
+    def dispatch(self, message: int, body: dict[str, Any]) -> None:
+        nvr = self.server
+        name = body.get("Name", "")
+        if (message, name) in nvr.broken:
+            raise ConnectionError
+        if message == 1000:
+            nvr.logins += 1
+            ok = body["PassWord"] == PASSWORD_HASH
+            self.reply(message, Ret=100 if ok else 203, AliveInterval=nvr.alive_interval)
+        elif message == 1410:
+            threading.Thread(target=self.stream, daemon=True).start()
+        elif message == 1500:
+            self.reply(message)
+            for event in nvr.alarms:
+                self.send(1504, json.dumps({"Name": "AlarmInfo", "AlarmInfo": event}).encode())
+        elif message == 1560:
+            if nvr.snapshot_code:
+                self.reply(message, Ret=nvr.snapshot_code)
+            else:
+                self.send(1561, JPEG + b"\x00\x00")
+        elif message == 1440:
+            begin = body["OPFileQuery"]["BeginTime"]
+            end = body["OPFileQuery"]["EndTime"]
+            found = [item for item in nvr.recordings if begin <= item <= end][:64]
+            files = [
+                {
+                    "BeginTime": item,
+                    "EndTime": item,
+                    "FileName": f"/idea0/{item}[M][0].h264",
+                    "FileLength": nvr.recording_size,
+                }
+                for item in found
+            ]
+            self.reply(message, Ret=100 if found else 119, OPFileQuery=files)
+        elif message == 1040:
+            if name == "Detect":
+                nvr.data["Detect"] |= body["Detect"]
+            else:
+                nvr.data[name] = body[name]
+            self.reply(message, Name=name)
+        elif message == 1424:
+            self.reply(message)
+        elif message == 1420:
+            for start in range(0, len(nvr.recording), 1000):
+                self.send(1426, nvr.recording[start : start + 1000])
+            if nvr.recording_cut:
+                raise ConnectionError
+            self.send(1426, b"")
+        elif message == 1442:
+            position = body["OPLogQuery"]["LogPosition"]
+            page = [item for item in nvr.log if item["Position"] >= position][:2]
+            self.reply(message, Ret=100 if page else 119, OPLogQuery=page)
+        elif name in nvr.unsupported or (name.startswith("bypass@") and name not in nvr.data):
+            self.reply(message, Ret=607)
+        elif name in nvr.data:
+            self.reply(message, Name=name, **{name: nvr.data[name]})
+        else:
+            self.reply(message, Name=name)
+
+    def stream(self) -> None:
+        try:
+            for packet in self.server.packets():
+                self.send(1412, packet)
+        except OSError:
+            pass
+
+
+class FakeNvr(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, address: tuple[str, int] = ("127.0.0.1", 0)) -> None:
+        super().__init__(address, Session)
+        self.requests: list[tuple[int, dict[str, Any]]] = []
+        self.logins = 0
+        self.alive_interval = 20
+        self.alarms: list[dict[str, Any]] = []
+        self.snapshot_code = 0
+        self.unsupported: set[str] = set()
+        self.broken: set[tuple[int, str]] = set()  # requests that close the connection
+        self.recordings: list[str] = []
+        self.recording = b""
+        self.recording_cut = False  # the connection drops before the end
+        self.recording_size = "0x10"  # kilobytes
+        self.log: list[dict[str, Any]] = []
+        self.packets: Any = lambda: iter(())
+        self.data: dict[str, Any] = {
+            "SystemInfo": {"HardWare": "FAKE", "SoftWareVersion": "V1", "SerialNo": "0"},
+            "WorkState": {"ChannelState": [{"Bitrate": 900}, {"Bitrate": 0}]},
+            "NetWork.Nat": {"NatEnable": True},
+            "General.AutoMaintain": {"AutoRebootDay": "Tuesday", "AutoRebootHour": 1},
+            "bypass@Camera.WhiteLight.[0]": {
+                "Brightness": 50,
+                "MoveTrigLight": {"Duration": 60, "Level": 3},
+                "WorkMode": "Intelligent",
+            },
+            "bypass@Detect.DetectTrack.[0]": {"Enable": 1, "ReturnTime": 300, "Sensitivity": 1},
+            "bypass@Detect.HumanDetection.[0]": [{"Enable": True, "ObjectType": 0}],
+            "OPTimeQuery": "2026-01-02 03:04:05",
+            "ChannelTitle": ["Front", ""],
+            "NetWork.ChnStatus": [
+                {"ChnName": f"D0{n}", "CurRes": "3M", "Status": "Connected"} for n in (1, 2)
+            ],
+            "StorageInfo": [
+                {
+                    "Partition": [
+                        {
+                            "IsCurrent": True,
+                            "TotalSpace": "0x10",
+                            "RemainSpace": "0x1",
+                            "OldStartTime": "2026-01-01 00:00:00",
+                        },
+                        {"TotalSpace": "0x0"},
+                    ]
+                }
+            ],
+            "Detect": {
+                "MotionDetect": [
+                    {"Enable": True, "Level": 3, "EventHandler": {"RecordEnable": True}}
+                    for _ in range(2)
+                ]
+            },
+        }
+
+    @property
+    def port(self) -> int:
+        return self.server_address[1]
+
+
+def synthetic_video() -> list[bytes]:
+    """Two seconds of H.264, split into DVRIP packets of one picture each."""
+    source = ["-f", "lavfi", "-i", "testsrc=size=320x240:rate=12", "-t", "2"]
+    encoder = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "24", "-bf", "0"]
+    encoder += ["-x264-params", "aud=1:slices=1:sliced-threads=0"]
+    command = ["ffmpeg", "-v", "error", *source, *encoder, "-f", "h264", "pipe:1"]
+    data = subprocess.run(command, capture_output=True, check=True).stdout
+    delimiter = b"\x00\x00\x00\x01\x09"
+    pictures = [delimiter + part for part in data.split(delimiter)[1:]]
+    return [
+        i_frame(picture, 0x12, 12) if number == 0 else p_frame(picture)
+        for number, picture in enumerate(pictures)
+    ]
+
+
+def main() -> None:
+    pictures = synthetic_video()
+
+    def packets() -> Any:
+        while True:
+            for picture in pictures:
+                yield from (picture[i : i + 32768] for i in range(0, len(picture), 32768))
+                time.sleep(1 / 12)
+
+    nvr = FakeNvr(("", int(sys.argv[1]) if len(sys.argv) > 1 else 34567))
+    nvr.packets = packets
+    nvr.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

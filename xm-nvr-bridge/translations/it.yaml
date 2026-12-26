@@ -1,0 +1,20 @@
+configuration:
+  nvr_host: {name: Indirizzo dell'NVR, description: Indirizzo IP o nome host dell'NVR.}
+  nvr_port: {name: Porta dell'NVR, description: "Porta DVRIP, normalmente 34567."}
+  nvr_username: {name: Utente dell'NVR, description: Meglio un account dedicato con i soli permessi di visione.}
+  nvr_password: {name: Password dell'NVR}
+  cameras: {name: Telecamere, description: "Facoltativo: se vuoto usa tutte le telecamere dell'NVR. Nome (usato nell'indirizzo dello stream), numero del canale come mostrato dall'NVR (da 1), stream main o sub, conversione in H.264, pulsanti per muovere la telecamera (ptz), destra e sinistra scambiate (ptz_invert)."}
+  rtsp_username: {name: Utente RTSP, description: Protegge gli stream pubblicati. Va impostato insieme alla password.}
+  rtsp_password: {name: Password RTSP}
+  api_token: {name: Token API, description: Segreto che abilita l'API HTTP e gli snapshot. Se vuoto, l'app ne crea uno per l'integrazione.}
+  mqtt_host: {name: Broker MQTT, description: Lasciare vuoto per usare il broker di Home Assistant.}
+  mqtt_port: {name: Porta MQTT}
+  mqtt_username: {name: Utente MQTT}
+  mqtt_password: {name: Password MQTT}
+  mqtt_prefix: {name: Prefisso dei topic MQTT}
+  mqtt_discovery: {name: Discovery MQTT, description: Crea le entità via MQTT. Lasciala spenta se usi l'integrazione.}
+  mqtt_controls: {name: Comandi via MQTT, description: "Aggiunge interruttori e pulsanti: rilevamento del movimento, luce bianca, inseguimento, movimento della telecamera, ora e riavvio. Chiunque possa scrivere sul broker può usarli."}
+  log_level: {name: Livello di log}
+network:
+  8554/tcp: Stream RTSP (serve solo a client esterni a Home Assistant)
+  8099/tcp: API HTTP (serve solo a client esterni a Home Assistant)

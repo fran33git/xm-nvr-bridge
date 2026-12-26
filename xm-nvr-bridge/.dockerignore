@@ -1,0 +1,5 @@
+**/__pycache__
+*.md
+!licenses/*.md
+translations
+config.yaml

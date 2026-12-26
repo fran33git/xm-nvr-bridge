@@ -1,0 +1,28 @@
+name: Bug report
+description: Something does not work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Remove passwords, public addresses and serial numbers before posting.
+  - type: input
+    id: version
+    attributes:
+      label: Version and installation
+      placeholder: 0.9.0, Home Assistant OS on a Raspberry Pi 5
+    validations: {required: true}
+  - type: input
+    id: device
+    attributes:
+      label: NVR model and firmware
+      description: The "hardware" and "software" fields of /api/info, or the label of the device
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happens, and what did you expect?
+    validations: {required: true}
+  - type: textarea
+    id: log
+    attributes:
+      label: Log, with log_level set to debug
+      render: text

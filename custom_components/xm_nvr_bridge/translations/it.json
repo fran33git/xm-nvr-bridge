@@ -1,0 +1,156 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Collega il bridge",
+        "description": "Inserisci l'indirizzo del computer che esegue il container e il suo `API_TOKEN`. Se hai installato l'app questo modulo non serve: Home Assistant la trova da solo.",
+        "data": {
+          "host": "Host",
+          "port": "Porta API",
+          "rtsp_port": "Porta RTSP",
+          "token": "Token API"
+        }
+      },
+      "hassio_confirm": {
+        "title": "XM NVR Bridge",
+        "description": "Aggiungere le telecamere dell'app XM NVR Bridge?"
+      },
+      "reauth_confirm": {
+        "title": "Token errato",
+        "description": "Inserisci l'`API_TOKEN` attuale del bridge.",
+        "data": {
+          "token": "Token API"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Il bridge non risponde. Controlla che sia avviato e collegato all'NVR.",
+      "invalid_auth": "Il token è stato rifiutato."
+    },
+    "abort": {
+      "already_configured": "Questo bridge è già configurato.",
+      "reauth_successful": "Il token è stato aggiornato."
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "motion": {
+        "name": "Movimento"
+      },
+      "person": {
+        "name": "Persona"
+      },
+      "connectivity": {
+        "name": "Connessione"
+      },
+      "cloud": {
+        "name": "Accesso cloud"
+      }
+    },
+    "sensor": {
+      "last_recording": {
+        "name": "Ultima registrazione"
+      },
+      "bitrate": {
+        "name": "Bitrate"
+      },
+      "firmware": {
+        "name": "Firmware"
+      },
+      "auto_restart": {
+        "name": "Prossimo riavvio"
+      },
+      "oldest_recording": {
+        "name": "Registrazione più vecchia"
+      },
+      "disk_size": {
+        "name": "Dimensione disco"
+      }
+    },
+    "switch": {
+      "motion_detection": {
+        "name": "Rilevamento movimento"
+      },
+      "person_detection": {
+        "name": "Rilevamento persone"
+      },
+      "tracking": {
+        "name": "Inseguimento"
+      }
+    },
+    "number": {
+      "light_brightness": {
+        "name": "Luminosità luce"
+      }
+    },
+    "button": {
+      "ptz_up": {
+        "name": "Muovi su"
+      },
+      "ptz_down": {
+        "name": "Muovi giù"
+      },
+      "ptz_left": {
+        "name": "Muovi a sinistra"
+      },
+      "ptz_right": {
+        "name": "Muovi a destra"
+      },
+      "ptz_zoom_in": {
+        "name": "Ingrandisci"
+      },
+      "ptz_zoom_out": {
+        "name": "Riduci"
+      },
+      "sync_time": {
+        "name": "Sincronizza orologio"
+      },
+      "restart": {
+        "name": "Riavvia"
+      }
+    },
+    "select": {
+      "light": {
+        "name": "Luce bianca",
+        "state": {
+          "off": "Spenta",
+          "on": "Accesa",
+          "auto": "Automatica",
+          "scheduled": "A orario",
+          "motion": "Su movimento"
+        }
+      },
+      "person_sensitivity": {
+        "name": "Sensibilità persone",
+        "state": {
+          "low": "Bassa",
+          "medium": "Media",
+          "high": "Alta"
+        }
+      },
+      "tracking_sensitivity": {
+        "name": "Sensibilità inseguimento",
+        "state": {
+          "low": "Bassa",
+          "medium": "Media",
+          "high": "Alta"
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "command_failed": {
+      "message": "Il bridge ha rifiutato il comando: {error}"
+    }
+  },
+  "selector": {
+    "recording_type": {
+      "options": {
+        "motion": "movimento",
+        "regular": "continua",
+        "alarm": "allarme",
+        "manual": "manuale"
+      }
+    }
+  }
+}

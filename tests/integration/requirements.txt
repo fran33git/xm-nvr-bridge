@@ -1,0 +1,11 @@
+# Home Assistant 2026.10.4, with what its camera component needs.
+# Keep the versions in its package_constraints.txt: Dependabot skips this file.
+pytest-homeassistant-custom-component==0.13.375
+PyTurboJPEG==1.8.3
+av==19.0.0
+numpy==2.3.2
+bluetooth-adapters==2.4.0
+bluetooth-auto-recovery==1.6.4
+bluetooth-data-tools==1.29.24
+habluetooth==7.1.2
+paho-mqtt==2.1.0

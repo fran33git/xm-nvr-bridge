@@ -1,0 +1,20 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: {interval: monthly}
+    cooldown: {default-days: 7}
+    groups:
+      actions: {patterns: ["*"]}
+  - package-ecosystem: docker
+    directory: /xm-nvr-bridge
+    schedule: {interval: monthly}
+    cooldown: {default-days: 7}
+  - package-ecosystem: pip
+    directories: [/xm-nvr-bridge, /tests, /docs]
+    # Versions chosen by Home Assistant: they only change together with it.
+    exclude-paths: ["integration/**"]
+    schedule: {interval: monthly}
+    cooldown: {default-days: 7}
+    groups:
+      python: {patterns: ["*"]}

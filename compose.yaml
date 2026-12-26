@@ -1,0 +1,13 @@
+services:
+  xm-nvr-bridge:
+    image: ghcr.io/fran33git/xm-nvr-bridge:0.9
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "8554:8554" # RTSP
+      - "8099:8099" # HTTP API
+    user: "65534:65534"
+    read_only: true
+    tmpfs: /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]

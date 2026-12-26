@@ -1,0 +1,65 @@
+site_name: XM NVR Bridge
+site_description: Per-channel RTSP, snapshots and motion events for XiongMai / XMEye NVRs
+site_url: https://fran33git.github.io/xm-nvr-bridge/
+repo_url: https://github.com/fran33git/xm-nvr-bridge
+repo_name: fran33git/xm-nvr-bridge
+edit_uri: edit/main/docs/
+
+exclude_docs: requirements.txt
+
+theme:
+  name: material
+  font: false
+  logo: icon.png
+  favicon: icon.png
+  features:
+    - content.code.copy
+    - navigation.footer
+    - navigation.sections
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: blue grey
+      accent: teal
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: blue grey
+      accent: teal
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+
+markdown_extensions:
+  - admonition
+  - def_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.snippets:
+      check_paths: true
+  - pymdownx.tabbed:
+      alternate_style: true
+
+nav:
+  - Overview: index.md
+  - User guide:
+      - Native RTSP first: native-rtsp.md
+      - Home Assistant: home-assistant.md
+      - Docker: docker.md
+      - Configuration: configuration.md
+      - HTTP API: api.md
+      - MQTT: mqtt.md
+      - Automation examples: automations.md
+      - Troubleshooting: troubleshooting.md
+      - Security: security.md
+  - Development:
+      - Architecture: architecture.md
+      - Development: development.md
+  - Research:
+      - Protocol notes: protocol.md
+      - Settings catalogue: settings-catalogue.md
