@@ -549,7 +549,7 @@ class Handler(BaseHTTPRequestHandler):
             except (LoginSuspended, Busy) as exc:
                 self._json({"error": str(exc)}, HTTPStatus.SERVICE_UNAVAILABLE)
             except (CommandError, DvripError) as exc:
-                log.warning("%s %s: %s", self.command, urlsplit(self.path).path, exc)
+                log.warning("%s %r: %s", self.command, urlsplit(self.path).path, exc)
                 self._json({"error": str(exc)}, HTTPStatus.BAD_GATEWAY)
             except (ConnectionError, TimeoutError):
                 raise
@@ -587,7 +587,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def log_message(self, format: str, *args: Any) -> None:
-        log.debug("%s %s", self.client_address[0], format % args)
+        # Quoted: a request may contain control characters.
+        log.debug("%s %r", self.client_address[0], format % args)
 
 
 class ApiServer(ThreadingHTTPServer):

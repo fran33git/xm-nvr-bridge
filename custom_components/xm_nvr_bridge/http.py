@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from http import HTTPStatus
 
 from aiohttp import ClientError, web
@@ -12,6 +13,7 @@ from homeassistant.core import HomeAssistant
 from .client import BridgeError
 from .const import DOMAIN
 
+_LOGGER = logging.getLogger(__name__)
 URL = "/api/xm_nvr_bridge/recording/{entry_id}/{camera}/{name}"
 HEADERS = ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges")
 
@@ -39,7 +41,8 @@ class RecordingView(HomeAssistantView):
         try:
             source = await entry.runtime_data.client.recording(camera, name, headers)
         except BridgeError as exc:
-            return web.Response(status=HTTPStatus.BAD_GATEWAY, text=str(exc))
+            _LOGGER.warning("Recording not available: %s", exc)
+            return web.Response(status=HTTPStatus.BAD_GATEWAY)
         try:
             response = web.StreamResponse(
                 status=source.status,
