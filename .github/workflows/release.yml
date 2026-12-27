@@ -18,6 +18,7 @@ jobs:
     name: Publish
     needs: check
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     permissions:
       contents: write
       packages: write
