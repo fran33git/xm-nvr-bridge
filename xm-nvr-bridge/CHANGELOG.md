@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.0
 
 - Download any interval as MP4, even across several recordings
 - Calendar and timeline of the recordings in the HTTP API

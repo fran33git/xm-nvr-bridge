@@ -1,5 +1,5 @@
 name: XM NVR Bridge
-version: "0.9.0"
+version: "0.10.0"
 slug: xm_nvr_bridge
 description: Live video, sensors, controls and recordings of XiongMai / XMEye NVRs
 url: https://github.com/fran33git/xm-nvr-bridge
