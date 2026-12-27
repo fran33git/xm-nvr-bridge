@@ -15,6 +15,7 @@ from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 URL = "/api/xm_nvr_bridge/recording/{entry_id}/{camera}/{name}"
+THUMBNAIL_URL = "/api/xm_nvr_bridge/thumbnail/{entry_id}/{camera}/{name}"
 HEADERS = ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges")
 
 
@@ -59,3 +60,30 @@ class RecordingView(HomeAssistantView):
         finally:
             source.close()
         return response
+
+
+class ThumbnailView(HomeAssistantView):
+    url = THUMBNAIL_URL
+    name = "api:xm_nvr_bridge:thumbnail"
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+
+    async def get(
+        self, request: web.Request, entry_id: str, camera: str, name: str
+    ) -> web.Response:
+        entry = self.hass.config_entries.async_get_entry(entry_id)
+        if (
+            entry is None
+            or entry.domain != DOMAIN
+            or entry.state is not ConfigEntryState.LOADED
+            or camera not in [item["name"] for item in entry.runtime_data.cameras]
+            or not name.replace("-", "").isdigit()
+        ):
+            return web.Response(status=HTTPStatus.NOT_FOUND)
+        try:
+            image = await entry.runtime_data.client.thumbnail(camera, name)
+        except BridgeError as exc:
+            _LOGGER.debug("Thumbnail not available: %s", exc)
+            return web.Response(status=HTTPStatus.NOT_FOUND)
+        return web.Response(body=image, content_type="image/jpeg")

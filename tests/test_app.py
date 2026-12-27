@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 from contextlib import closing
 from dataclasses import replace
+from datetime import datetime
 from http.client import IncompleteRead
 
 import pytest
@@ -30,6 +31,31 @@ def test_cameras_are_detected(nvr, config, device):
     ]
     found = cameras.detect(replace(config, cameras=()), device, threading.Event())
     assert [(camera.name, camera.channel) for camera in found.cameras] == [("d01", 1), ("d03", 3)]
+
+
+def test_analog_channels_fall_back_to_channel_count(nvr, device):
+    nvr.data["NetWork.ChnStatus"] = [{}, {}, {}]
+    nvr.data["SystemInfo"] |= {"DigChannel": 0, "ChannelNum": 3}
+    found = device.run(cameras.used_channels)
+    assert [(camera.name, camera.channel, camera.index) for camera in found] == [
+        ("d01", 1, 0),
+        ("d02", 2, 1),
+        ("d03", 3, 2),
+    ]
+
+
+@pytest.mark.parametrize(
+    "system",
+    [
+        {"DigChannel": 2, "ChannelNum": 3},
+        {"DigChannel": 0, "ChannelNum": 0},
+        {"DigChannel": 0, "ChannelNum": 129},
+    ],
+)
+def test_channel_fallback_is_bounded(nvr, device, system):
+    nvr.data["NetWork.ChnStatus"] = [{}, {}]
+    nvr.data["SystemInfo"] |= system
+    assert device.run(cameras.used_channels) == ()
 
 
 def test_listed_cameras_are_not_changed(nvr, config, device):
@@ -100,6 +126,25 @@ def test_parser_with_packets_of_any_size():
         assert (frames[0].codec, frames[0].fps, frames[0].keyframe) == ("hevc", 12, True)
 
 
+def test_range_keeps_complete_gops():
+    from xm_nvr_bridge.dvrip import VideoFrame
+    from xm_nvr_bridge.recordings import trim_range
+
+    start = datetime(2026, 1, 2, 3, 0, 1)
+    end = datetime(2026, 1, 2, 3, 0, 3)
+
+    def frame(second, key=False):
+        return VideoFrame("h264", 25, key, str(second).encode(), start.replace(second=second))
+
+    source = [frame(0, True), frame(0), frame(2, True), frame(2), frame(4, True)]
+    assert [item.data for item in trim_range(iter(source), start, end)] == [
+        b"0",
+        b"0",
+        b"2",
+        b"2",
+    ]
+
+
 @pytest.fixture(scope="module")
 def video():
     return b"".join(synthetic_video())
@@ -134,6 +179,17 @@ def test_recording(nvr, serve, config, device, video, tmp_path, monkeypatch, lim
     status, headers, data = fetch(serve, config, device, URL)
     assert (status, headers["Content-Type"]) == (200, "video/mp4")
     assert frames_in(data, tmp_path) == 24
+
+
+def test_recording_range(nvr, serve, config, device, video, tmp_path):  # noqa: F811
+    nvr.recording = video
+    status, headers, data = fetch(serve, config, device, URL + "?end=20260102-030001")
+    assert (status, headers["Content-Type"]) == (200, "video/mp4")
+    assert frames_in(data, tmp_path) == 24
+    assert [item for item in nvr.request_channels if item[0] in (1420, 1424)] == [
+        (1424, 0),
+        (1420, 0),
+    ]
 
 
 def test_part_of_a_recording(nvr, serve, config, device, video):  # noqa: F811
@@ -261,3 +317,14 @@ def test_ready_files_do_not_wait_for_the_others(config, device, monkeypatch):
     finish.set()
     slow.join(5)
     assert not files._preparing
+
+
+def test_ignored_camera_setting_is_an_error(nvr, device, monkeypatch):
+    from xm_nvr_bridge import settings
+    from xm_nvr_bridge.dvrip import DvripError
+
+    monkeypatch.setattr(settings, "WRITE_INTERVAL", 0)
+    name = "bypass@Camera.WhiteLight.[0]"
+    nvr.ignored_writes.add(name)
+    with pytest.raises(DvripError, match="not stored"):
+        device.run(lambda client: settings.write_settings(client, 0, {"light": "off"}))

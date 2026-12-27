@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Download any interval as MP4, even across several recordings
+- Calendar and timeline of the recordings in the HTTP API
+- Media browser: thumbnails of the recordings, and only the days that have some
+- Cameras of analog DVRs are detected
+- Changes to motion detection and camera settings are read back, and reported if the NVR ignored them
+- Security notes on the known vulnerabilities of the firmware
+
 ## 0.9.0
 
 First public release. Version 1.0.0 will follow once more people have installed it.

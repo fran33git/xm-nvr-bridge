@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+import logging
+from datetime import date, timedelta
 from typing import Any
 
 from homeassistant.components.media_player import MediaClass, MediaType
@@ -20,11 +21,39 @@ from homeassistant.util import dt as dt_util
 
 from .client import BridgeError
 from .const import DOMAIN
-from .http import URL
+from .http import THUMBNAIL_URL, URL
 from .hub import BridgeConfigEntry
 
 DAYS = 30
 MIME = "video/mp4"
+_LOGGER = logging.getLogger(__name__)
+
+
+def _default_days(today: date) -> list[str]:
+    return [(today - timedelta(days=n)).isoformat() for n in range(DAYS)]
+
+
+async def _recorded_days(entry: BridgeConfigEntry, camera: str, today: date) -> list[str]:
+    first = today - timedelta(days=DAYS - 1)
+    months = {first.strftime("%Y-%m"), today.strftime("%Y-%m")}
+    found: set[str] = set()
+    try:
+        for month in months:
+            answer = await entry.runtime_data.client.get(
+                "/api/recordings/calendar", cam=camera, month=month
+            )
+            found.update(answer["days"])
+        valid = set()
+        for value in found:
+            parsed = date.fromisoformat(value)
+            if value != parsed.isoformat():
+                raise ValueError("invalid recording calendar date")
+            if first <= parsed <= today:
+                valid.add(value)
+    except (BridgeError, KeyError, TypeError, ValueError) as exc:
+        _LOGGER.warning("Recording calendar unavailable; showing all recent days: %s", exc)
+        return _default_days(today)
+    return sorted(valid, reverse=True)
 
 
 async def async_get_media_source(hass: HomeAssistant) -> MediaSource:
@@ -66,8 +95,7 @@ class BridgeMediaSource(MediaSource):
             names = [camera["name"] for camera in entry.runtime_data.cameras]
             return _folder(path, entry.title, [_folder(f"{path}/{n}", n) for n in names])
         if len(parts) == 2:
-            today = dt_util.now().date()
-            days = [(today - timedelta(days=n)).isoformat() for n in range(DAYS)]
+            days = await _recorded_days(entry, parts[1], dt_util.now().date())
             return _folder(path, parts[1], [_folder(f"{path}/{day}", day) for day in days])
         if len(parts) == 3:
             try:
@@ -102,6 +130,9 @@ def _folder(
 
 def _recording(path: str, recording: dict[str, Any], labels: dict[str, str]) -> BrowseMediaSource:
     name = recording["url"].rpartition("/")[2].removesuffix(".mp4")
+    thumbnail = THUMBNAIL_URL.format(
+        entry_id=path.split("/")[0], camera=path.split("/")[1], name=name
+    )
     start, end = recording["start"][11:], recording["end"][11:]
     key = f"component.{DOMAIN}.selector.recording_type.options.{recording['type']}"
     reason = f" · {labels[key]}" if key in labels else ""
@@ -111,6 +142,7 @@ def _recording(path: str, recording: dict[str, Any], labels: dict[str, str]) -> 
         media_class=MediaClass.VIDEO,
         media_content_type=MIME,
         title=f"{start} - {end}{reason}",
+        thumbnail=thumbnail,
         can_play=True,
         can_expand=False,
     )

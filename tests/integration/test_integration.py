@@ -2,6 +2,7 @@ import asyncio
 import json
 import re
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,7 @@ from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from homeassistant.setup import async_setup_component
 
 from conftest import ROOT, TOKEN
-from fake_nvr import synthetic_video
+from fake_nvr import JPEG, synthetic_video
 
 DOMAIN = "xm_nvr_bridge"
 
@@ -106,14 +107,18 @@ async def test_camera(hass, loaded):
     assert (await async_get_image(hass, "camera.front")).content.startswith(b"\xff\xd8")
 
 
-async def test_recordings(hass, loaded, nvr, hass_client):
+async def test_recordings(hass, loaded, nvr, hass_client, monkeypatch):
+    monkeypatch.setattr(
+        "custom_components.xm_nvr_bridge.media_source.dt_util.now",
+        lambda: datetime(2026, 1, 2, 12),
+    )
     nvr.recording = b"".join(await hass.async_add_executor_job(synthetic_video))
     assert await async_setup_component(hass, "media_source", {})
     root = f"media-source://{DOMAIN}"
     cameras = await media_source.async_browse_media(hass, root)
     assert [item.title for item in cameras.children] == ["front", "back"]
     days = await media_source.async_browse_media(hass, cameras.children[0].media_content_id)
-    assert len(days.children) == 30
+    assert [item.title for item in days.children] == ["2026-01-02"]
     day = f"{root}/{loaded.entry_id}/front/2026-01-02"
     [recording] = (await media_source.async_browse_media(hass, day)).children
     assert recording.title == "03:00:00 - 03:00:00 · motion"
@@ -122,6 +127,11 @@ async def test_recordings(hass, loaded, nvr, hass_client):
     assert translated.title.endswith("movimento")
     media = await media_source.async_resolve_media(hass, recording.media_content_id, None)
     client = await hass_client()
+    thumbnail_url = f"/api/{DOMAIN}/thumbnail/{loaded.entry_id}/front/20260102-030000"
+    assert recording.thumbnail == thumbnail_url
+    response = await client.get(thumbnail_url)
+    assert (response.status, response.content_type) == (200, "image/jpeg")
+    assert await response.read() == JPEG
     response = await client.get(media.url)
     assert (response.status, response.content_type) == (200, "video/mp4")
     video = await response.read()
@@ -130,6 +140,34 @@ async def test_recordings(hass, loaded, nvr, hass_client):
     assert (part.status, await part.read()) == (206, video[:10])
     for path in (media.url.replace("front", "nope"), media.url.replace("2026", "x")):
         assert (await client.get(path)).status == 404
+
+
+async def test_recording_calendar_fallback(hass, loaded, nvr, monkeypatch):
+    monkeypatch.setattr(
+        "custom_components.xm_nvr_bridge.media_source.dt_util.now",
+        lambda: datetime(2026, 1, 2, 12),
+    )
+    assert await async_setup_component(hass, "media_source", {})
+    nvr.unsupported_messages.add(1446)
+    root = f"media-source://{DOMAIN}/{loaded.entry_id}/front"
+    days = await media_source.async_browse_media(hass, root)
+    assert len(days.children) == 30
+
+
+async def test_recording_calendar_malformed_fallback(hass, loaded, monkeypatch):
+    monkeypatch.setattr(
+        "custom_components.xm_nvr_bridge.media_source.dt_util.now",
+        lambda: datetime(2026, 1, 2, 12),
+    )
+
+    def malformed_calendar(self, query):
+        return {"cam": query["cam"], "month": query["month"], "days": ["20260102"]}
+
+    monkeypatch.setattr("xm_nvr_bridge.api.Api.calendar", malformed_calendar)
+    assert await async_setup_component(hass, "media_source", {})
+    root = f"media-source://{DOMAIN}/{loaded.entry_id}/front"
+    days = await media_source.async_browse_media(hass, root)
+    assert len(days.children) == 30
 
 
 async def test_broken_recording(hass, loaded, nvr, hass_client, monkeypatch):
@@ -155,6 +193,17 @@ async def test_recordings_need_a_login(hass, loaded, hass_client_no_auth):
     client = await hass_client_no_auth()
     url = f"/api/{DOMAIN}/recording/{loaded.entry_id}/front/20260102-030000"
     assert (await client.get(url)).status == 401
+    thumbnail_url = f"/api/{DOMAIN}/thumbnail/{loaded.entry_id}/front/20260102-030000"
+    assert (await client.get(thumbnail_url)).status == 401
+
+
+async def test_recording_thumbnail_unavailable(hass, loaded, nvr, hass_client):
+    assert await async_setup_component(hass, "media_source", {})
+    nvr.thumbnail = None
+    root = f"media-source://{DOMAIN}/{loaded.entry_id}/front/2026-01-02"
+    [recording] = (await media_source.async_browse_media(hass, root)).children
+    client = await hass_client()
+    assert (await client.get(recording.thumbnail)).status == 404
 
 
 async def test_the_bridge_restarts(hass, loaded, bridge, nvr, monkeypatch):

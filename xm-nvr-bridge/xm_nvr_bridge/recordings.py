@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import threading
 from collections import OrderedDict
-from collections.abc import Generator, Iterator
+from collections.abc import Generator, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -33,6 +33,33 @@ def frames(client: DvripClient, item: dict[str, Any]) -> Iterator[VideoFrame]:
     parser = RecordingParser()
     for data in client.download(item):
         yield from parser.feed(data)
+
+
+def trim_range(
+    source: Iterable[VideoFrame], start: datetime, end: datetime
+) -> Iterator[VideoFrame]:
+    started = False
+    for frame in source:
+        if frame.timestamp is None:
+            raise DvripError("the recording has no timestamps")
+        if not started and not frame.keyframe:
+            continue
+        if frame.keyframe and frame.timestamp >= end:
+            return
+        started = True
+        yield frame
+
+
+def range_frames(
+    client: DvripClient, channel: int, start: datetime, end: datetime
+) -> Iterator[VideoFrame]:
+    parser = RecordingParser()
+
+    def decoded() -> Iterator[VideoFrame]:
+        for data in client.download_range(channel, start, end):
+            yield from parser.feed(data)
+
+    yield from trim_range(decoded(), start, end)
 
 
 def _command(first: VideoFrame, output: list[str]) -> list[str]:
@@ -74,6 +101,22 @@ class Recordings:
             # A session of its own: commands must not wait for the end of a download.
             with self.device.session() as client:
                 source = frames(client, item)
+                first = next(source, None)
+                if first is None:
+                    raise DvripError("the recording has no video")
+                yield first, source
+        finally:
+            self._slots.release()
+
+    @contextmanager
+    def _range_frames(
+        self, camera: Camera, start: datetime, end: datetime
+    ) -> Iterator[tuple[VideoFrame, Iterator[VideoFrame]]]:
+        if not self._slots.acquire(blocking=False):
+            raise Busy("too many downloads, try again later")
+        try:
+            with self.device.session() as client:
+                source = range_frames(client, camera.index, start, end)
                 first = next(source, None)
                 if first is None:
                     raise DvripError("the recording has no video")
@@ -125,33 +168,40 @@ class Recordings:
 
     def stream(self, item: dict[str, Any]) -> Generator[bytes]:
         """Yield an MP4 that can be played while it arrives."""
-        output = ["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"]
         with self._frames(item) as (first, rest):
-            process = subprocess.Popen(
-                _command(first, output), stdin=subprocess.PIPE, stdout=subprocess.PIPE
-            )
-            assert process.stdin and process.stdout  # noqa: S101 (for mypy)
+            yield from self._stream_output(first, rest)
 
-            errors: list[DvripError] = []
+    def stream_range(self, camera: Camera, start: datetime, end: datetime) -> Generator[bytes]:
+        with self._range_frames(camera, start, end) as (first, rest):
+            yield from self._stream_output(first, rest)
 
-            def feed(pipe: IO[bytes]) -> None:
-                try:
-                    _feed(pipe, first, rest)
-                except DvripError as exc:
-                    errors.append(exc)
+    def _stream_output(self, first: VideoFrame, rest: Iterator[VideoFrame]) -> Generator[bytes]:
+        output = ["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"]
+        process = subprocess.Popen(
+            _command(first, output), stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        )
+        assert process.stdin and process.stdout  # noqa: S101 (for mypy)
 
-            feeder = threading.Thread(target=feed, args=(process.stdin,), daemon=True)
-            feeder.start()
+        errors: list[DvripError] = []
+
+        def feed(pipe: IO[bytes]) -> None:
             try:
-                while data := process.stdout.read(CHUNK):
-                    yield data
-                feeder.join(15)
-                if errors:
-                    raise errors[0]
-                if process.wait(15):
-                    raise DvripError("the recording cannot be converted")
-            finally:
-                process.kill()
-                process.stdout.close()
-                process.wait()
-                feeder.join(15)
+                _feed(pipe, first, rest)
+            except DvripError as exc:
+                errors.append(exc)
+
+        feeder = threading.Thread(target=feed, args=(process.stdin,), daemon=True)
+        feeder.start()
+        try:
+            while data := process.stdout.read(CHUNK):
+                yield data
+            feeder.join(15)
+            if errors:
+                raise errors[0]
+            if process.wait(15):
+                raise DvripError("the recording cannot be converted")
+        finally:
+            process.kill()
+            process.stdout.close()
+            process.wait()
+            feeder.join(15)
