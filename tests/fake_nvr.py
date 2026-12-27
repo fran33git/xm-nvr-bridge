@@ -12,26 +12,50 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from typing import Any
 
-HEADER = struct.Struct("<BB2xII2xHI")
+HEADER = struct.Struct("<BB2xIIBBHI")
 JPEG = b"\xff\xd8\xff\xe0" + b"picture" * 10 + b"\xff\xd9"
 PASSWORD_HASH = "S2fGqNFs"  # of "test"
 
 
-def i_frame(data: bytes, codec: int = 0x13, fps: int = 0x4C) -> bytes:
-    return b"\x00\x00\x01\xfc" + bytes([codec, fps, 0, 0]) + struct.pack("<II", 0, len(data)) + data
+def packed_time(value: datetime) -> int:
+    return (
+        ((value.year - 2000) << 26)
+        | (value.month << 22)
+        | (value.day << 17)
+        | (value.hour << 12)
+        | (value.minute << 6)
+        | value.second
+    )
+
+
+def i_frame(
+    data: bytes, codec: int = 0x13, fps: int = 0x4C, timestamp: datetime | None = None
+) -> bytes:
+    packed = packed_time(timestamp) if timestamp else 0
+    return (
+        b"\x00\x00\x01\xfc"
+        + bytes([codec, fps, 0, 0])
+        + struct.pack("<II", packed, len(data))
+        + data
+    )
 
 
 def p_frame(data: bytes) -> bytes:
     return b"\x00\x00\x01\xfd" + struct.pack("<I", len(data)) + data
 
 
+def jpeg_frame(data: bytes) -> bytes:
+    return b"\x00\x00\x01\xfe" + bytes(8) + struct.pack("<I", len(data)) + data
+
+
 class Session(socketserver.BaseRequestHandler):
     server: FakeNvr
 
     def send(self, message: int, payload: bytes) -> None:
-        self.request.sendall(HEADER.pack(0xFF, 1, 7, 0, message, len(payload)) + payload)
+        self.request.sendall(HEADER.pack(0xFF, 1, 7, 0, 0, 0, message, len(payload)) + payload)
 
     def reply(self, message: int, **values: Any) -> None:
         body = {"Ret": 100, "SessionID": "0x00000007", **values}
@@ -49,7 +73,10 @@ class Session(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         try:
             while True:
-                *_, message, length = HEADER.unpack(self.read(HEADER.size))
+                _magic, _version, _session, _sequence, channel, _packet, message, length = (
+                    HEADER.unpack(self.read(HEADER.size))
+                )
+                self.server.request_channels.append((message, channel))
                 body = json.loads(self.read(length).rstrip(b"\x00\n"))
                 self.server.requests.append((message, body))
                 self.dispatch(message, body)
@@ -61,6 +88,18 @@ class Session(socketserver.BaseRequestHandler):
         name = body.get("Name", "")
         if (message, name) in nvr.broken:
             raise ConnectionError
+        if message in nvr.unsupported_messages:
+            self.reply(message, Ret=102)
+            return
+        if message == 1042 and name in nvr.pending_writes:
+            if nvr.delayed_writes[name] > 0:
+                nvr.delayed_writes[name] -= 1
+            else:
+                pending = nvr.pending_writes.pop(name)
+                if name == "Detect":
+                    nvr.data["Detect"] |= pending["Detect"]
+                else:
+                    nvr.data[name] = pending[name]
         if message == 1000:
             nvr.logins += 1
             ok = body["PassWord"] == PASSWORD_HASH
@@ -76,10 +115,26 @@ class Session(socketserver.BaseRequestHandler):
                 self.reply(message, Ret=nvr.snapshot_code)
             else:
                 self.send(1561, JPEG + b"\x00\x00")
+        elif message == 2038:
+            if nvr.thumbnail_code or nvr.thumbnail is None:
+                self.reply(message, Ret=nvr.thumbnail_code or 109)
+            elif nvr.modern_thumbnails:
+                self.reply(message, JpgNum=1)
+                self.send(2140, jpeg_frame(nvr.thumbnail))
+            else:
+                frame = jpeg_frame(nvr.thumbnail)
+                chunk_size = frame.index(b"{") if nvr.thumbnail_split_at_brace else 17
+                for start in range(0, len(frame), chunk_size):
+                    self.send(2039, frame[start : start + chunk_size])
+                if nvr.thumbnail_terminator:
+                    self.send(2039, b"")
         elif message == 1440:
             begin = body["OPFileQuery"]["BeginTime"]
             end = body["OPFileQuery"]["EndTime"]
-            found = [item for item in nvr.recordings if begin <= item <= end][:64]
+            recordings = nvr.recordings
+            if nvr.channel_recordings is not None:
+                recordings = nvr.channel_recordings.get(body["OPFileQuery"]["Channel"], [])
+            found = [item for item in recordings if begin <= item <= end][:64]
             files = [
                 {
                     "BeginTime": item,
@@ -90,11 +145,36 @@ class Session(socketserver.BaseRequestHandler):
                 for item in found
             ]
             self.reply(message, Ret=100 if found else 119, OPFileQuery=files)
-        elif message == 1040:
-            if name == "Detect":
-                nvr.data["Detect"] |= body["Detect"]
+        elif message == 1444:
+            query = body["OPFileQuery"]
+            channels = (query["HighChannel"] << 32) | query["LowChannel"]
+            channel = channels.bit_length() - 1
+            if nvr.minute_map is None:
+                self.send(1445, b"")
             else:
-                nvr.data[name] = body[name]
+                self.send(
+                    1445,
+                    struct.pack("<II", 1, channel) + nvr.minute_map + nvr.minute_map_padding,
+                )
+        elif message == 1446:
+            channel = body["OPSCalendar"]["Channel"]
+            mask = (
+                nvr.calendar_masks.get(channel)
+                if nvr.calendar_masks is not None
+                else nvr.calendar_mask
+            )
+            if mask is None:
+                self.reply(message, Ret=103)
+            else:
+                self.reply(message, OPSCalendar={"Mask": mask})
+        elif message == 1040:
+            if name not in nvr.ignored_writes:
+                if nvr.delayed_writes.get(name, 0) > 0:
+                    nvr.pending_writes[name] = body
+                elif name == "Detect":
+                    nvr.data["Detect"] |= body["Detect"]
+                else:
+                    nvr.data[name] = body[name]
             self.reply(message, Name=name)
         elif message == 1424:
             self.reply(message)
@@ -130,13 +210,28 @@ class FakeNvr(socketserver.ThreadingTCPServer):
     def __init__(self, address: tuple[str, int] = ("127.0.0.1", 0)) -> None:
         super().__init__(address, Session)
         self.requests: list[tuple[int, dict[str, Any]]] = []
+        self.request_channels: list[tuple[int, int]] = []
         self.logins = 0
         self.alive_interval = 20
         self.alarms: list[dict[str, Any]] = []
         self.snapshot_code = 0
+        self.thumbnail: bytes | None = JPEG
+        self.thumbnail_code = 0
+        self.thumbnail_terminator = True
+        self.modern_thumbnails = False
+        self.thumbnail_split_at_brace = False
         self.unsupported: set[str] = set()
+        self.unsupported_messages: set[int] = set()
+        self.ignored_writes: set[str] = set()
+        self.delayed_writes: dict[str, int] = {}
+        self.pending_writes: dict[str, dict[str, Any]] = {}
         self.broken: set[tuple[int, str]] = set()  # requests that close the connection
+        self.minute_map: bytes | None = None
+        self.minute_map_padding = b""
+        self.calendar_mask = 2
+        self.calendar_masks: dict[int, int | None] | None = None
         self.recordings: list[str] = []
+        self.channel_recordings: dict[int, list[str]] | None = None
         self.recording = b""
         self.recording_cut = False  # the connection drops before the end
         self.recording_size = "0x10"  # kilobytes
@@ -195,7 +290,7 @@ def synthetic_video() -> list[bytes]:
     delimiter = b"\x00\x00\x00\x01\x09"
     pictures = [delimiter + part for part in data.split(delimiter)[1:]]
     return [
-        i_frame(picture, 0x12, 12) if number == 0 else p_frame(picture)
+        i_frame(picture, 0x12, 12, datetime(2026, 1, 2, 3)) if number == 0 else p_frame(picture)
         for number, picture in enumerate(pictures)
     ]
 

@@ -19,12 +19,22 @@ UNUSED = (None, "", "NoConfig")
 def used_channels(client: DvripClient) -> tuple[Camera, ...]:
     """A camera that is offline now is included: only unused channels are not."""
     statuses = client.channel_statuses()
-    return tuple(
+    statuses = statuses if isinstance(statuses, list) else []
+    found = tuple(
         # The name depends on the channel only: titles can change, addresses should not.
         Camera(f"d{number:02}", number)
-        for number, status in enumerate(statuses if isinstance(statuses, list) else [], 1)
+        for number, status in enumerate(statuses, 1)
         if isinstance(status, dict) and status.get("Status") not in UNUSED
     )
+    if found or any(
+        isinstance(status, dict) and status.get("Status") not in (None, "") for status in statuses
+    ):
+        return found
+    system = client.system_info()
+    count = system.get("ChannelNum")
+    if system.get("DigChannel") != 0 or type(count) is not int or not 1 <= count <= 128:
+        return ()
+    return tuple(Camera(f"d{number:02}", number) for number in range(1, count + 1))
 
 
 def detect(config: Config, device: Device, stop: threading.Event) -> Config:

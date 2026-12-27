@@ -14,14 +14,17 @@ import json
 import socket
 import struct
 import time
-from collections.abc import Iterator
+from calendar import monthrange
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-HEADER = struct.Struct("<BB2xII2xHI")
+HEADER = struct.Struct("<BB2xIIBBHI")
+DOWNLOAD_IDLE = 60.0
 MAX_PAYLOAD = 16 * 1024 * 1024
 FILE_PAGE = 64
+RECORD_MAP_BYTES = 720
 PTZ_EXTRA_STOPS = 2
 PTZ_STOP_INTERVAL = 0.5
 MAX_FRAME = 16 * 1024 * 1024
@@ -45,8 +48,12 @@ MSG_PLAYBACK_DATA = 1426
 MSG_ALARM_SUBSCRIBE = 1500
 MSG_ALARM = 1504
 MSG_FILE_QUERY = 1440
+MSG_RECORD_MAP = 1444
+MSG_CALENDAR = 1446
 MSG_LOG_QUERY = 1442
 MSG_SNAPSHOT = 1560
+MSG_THUMBNAIL = 2038
+MSG_THUMBNAIL_DATA = 2140
 
 # Packets the device may send at any moment, whatever we asked for.
 UNSOLICITED = frozenset({MSG_KEEPALIVE + 1, MSG_MONITOR_DATA, MSG_ALARM})
@@ -110,6 +117,22 @@ class VideoFrame:
     fps: int
     keyframe: bool
     data: bytes
+    timestamp: datetime | None = None
+
+
+def decode_frame_time(head: bytes) -> datetime | None:
+    value = struct.unpack_from("<I", head, 8)[0]
+    try:
+        return datetime(
+            2000 + ((value >> 26) & 0x3F),
+            (value >> 22) & 0x0F,
+            (value >> 17) & 0x1F,
+            (value >> 12) & 0x1F,
+            (value >> 6) & 0x3F,
+            value & 0x3F,
+        )
+    except ValueError:
+        return None
 
 
 def sofia_hash(password: str) -> str:
@@ -212,21 +235,25 @@ class RecordingParser:
 
     KEYFRAME = b"\x00\x00\x01\xfc"
 
-    def __init__(self) -> None:
+    def __init__(self, *, pictures: bool = False) -> None:
+        self._pictures = pictures  # JPEG frames would corrupt a video stream
         self._buffer = bytearray()
         self._codec: str | None = None
         self._fps = 0
+        self._timestamp: datetime | None = None
 
     def feed(self, data: bytes) -> Iterator[VideoFrame]:
         self._buffer += data
         position = 0
-        while len(self._buffer) - position >= 16:
+        while len(self._buffer) - position >= 8:
             head = bytes(self._buffer[position : position + 16])
             kind = head[3]
             if head[:3] != b"\x00\x00\x01" or kind not in FRAME_TYPES:
                 position = self._next_keyframe(position)
                 continue
             if kind in (FRAME_I, FRAME_JPEG):
+                if len(self._buffer) - position < 16:
+                    break
                 header, length = 16, struct.unpack_from("<I", head, 12)[0]
             elif kind == FRAME_P:
                 header, length = 8, struct.unpack_from("<I", head, 4)[0]
@@ -239,12 +266,17 @@ class RecordingParser:
                 break
             if kind == FRAME_I:
                 self._codec, self._fps = CODECS.get(head[4] & 0x0F), head[5] & 0x1F
+                self._timestamp = decode_frame_time(head)
                 if self._codec is None:
                     raise DvripError(f"unsupported video codec: {head[4]:#x}")
             if kind in (FRAME_I, FRAME_P) and self._codec and length:
                 start = position + header
                 data = bytes(self._buffer[start : start + length])
-                yield VideoFrame(self._codec, self._fps, kind == FRAME_I, data)
+                yield VideoFrame(self._codec, self._fps, kind == FRAME_I, data, self._timestamp)
+            if kind == FRAME_JPEG and self._pictures:
+                start = position + header
+                data = bytes(self._buffer[start : start + length])
+                yield VideoFrame("jpeg", self._fps, True, data, self._timestamp)
             position += header + length
         del self._buffer[:position]
 
@@ -314,11 +346,11 @@ class DvripClient:
 
     # -- transport ---------------------------------------------------------
 
-    def _send(self, message: int, body: dict[str, Any]) -> None:
+    def _send(self, message: int, body: dict[str, Any], channel: int = 0) -> None:
         if self._sock is None:
             raise DvripError("not connected")
         data = json.dumps(body, ensure_ascii=False).encode() + b"\n\x00"
-        header = HEADER.pack(0xFF, 0, self.session, self._sequence, message, len(data))
+        header = HEADER.pack(0xFF, 0, self.session, self._sequence, channel, 0, message, len(data))
         self._sequence = (self._sequence + 1) & 0xFFFFFFFF
         try:
             self._sock.settimeout(self.timeout)
@@ -358,7 +390,7 @@ class DvripClient:
         header = self._read_exact(HEADER.size, timeout or self.timeout, idle_ok=idle_ok)
         if header is None:
             return None
-        magic, _, _, _, message, length = HEADER.unpack(header)
+        magic, _, _, _, _, _, message, length = HEADER.unpack(header)
         if magic != 0xFF or length > MAX_PAYLOAD:
             raise DvripError("lost synchronisation with the device")
         return message, self._read_exact(length, self.timeout) or b""
@@ -371,6 +403,17 @@ class DvripClient:
                 return decode_json(packet[1])
         raise DvripError("no reply from the device")
 
+    def _wait_raw_reply(self, message: int) -> bytes:
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            packet = self._read_packet()
+            if packet is None or packet[0] in UNSOLICITED:
+                continue
+            if packet[0] != message:
+                raise DvripError("unexpected reply from the device")
+            return packet[1]
+        raise DvripError("no reply from the device")
+
     def _keepalive_if_due(self) -> None:
         if time.monotonic() - self._last_sent >= self.keepalive_interval:
             self._send(MSG_KEEPALIVE, self._body("KeepAlive"))
@@ -378,8 +421,10 @@ class DvripClient:
     def _body(self, name: str, **values: Any) -> dict[str, Any]:
         return {"Name": name, "SessionID": f"0x{self.session:08X}", **values}
 
-    def request(self, message: int, name: str, **values: Any) -> dict[str, Any]:
-        self._send(message, self._body(name, **values))
+    def request(
+        self, message: int, name: str, *, channel: int = 0, **values: Any
+    ) -> dict[str, Any]:
+        self._send(message, self._body(name, **values), channel=channel)
         reply = self._wait_reply()
         if reply.get("Ret") not in OK_CODES:
             raise CommandError(name or str(message), reply.get("Ret"))
@@ -450,6 +495,80 @@ class DvripClient:
     def set_time(self, value: datetime) -> None:
         self.request(MSG_MACHINE, "OPTimeSetting", OPTimeSetting=value.strftime(TIME_FORMAT))
 
+    def record_map(self, channel: int, day: datetime) -> list[int]:
+        if not 0 <= channel < 64:
+            raise DvripError("recording map channel must be between 0 and 63")
+        channel_mask = 1 << channel
+        query = {
+            "BeginTime": day.strftime(TIME_FORMAT),
+            "EndTime": day.replace(hour=23, minute=59, second=59).strftime(TIME_FORMAT),
+            "HighChannel": channel_mask >> 32,
+            "LowChannel": channel_mask & 0xFFFFFFFF,
+            "HighStreamType": "0x00000000",
+            "LowStreamType": "0x00000000",
+            "Sync": 0,
+            "Type": "h264",
+            "Event": "*",
+        }
+        self._send(MSG_RECORD_MAP, self._body("OPFileQuery", OPFileQuery=query))
+        data = self._wait_raw_reply(MSG_RECORD_MAP + 1)
+        if not data:
+            return [0] * 1440
+        if data.lstrip().startswith(b"{"):
+            reply = decode_json(data)
+            code = reply.get("Ret")
+            if code not in OK_CODES:
+                raise CommandError("OPFileQuery", code)
+            raise DvripError("unexpected recording map reply")
+        if len(data) == 8 + RECORD_MAP_BYTES + 1 and data[-1] == 0:
+            data = data[:-1]
+        if len(data) != 8 + RECORD_MAP_BYTES:
+            raise DvripError("invalid recording map length")
+        count, returned_channel = struct.unpack_from("<II", data)
+        if (count, returned_channel) != (1, channel):
+            raise DvripError("invalid recording map channel")
+        return [nibble for byte in data[8:] for nibble in (byte & 0x0F, byte >> 4)]
+
+    def _calendar_mask(self, channel: int, year: int, month: int) -> int:
+        query = {
+            "Event": "*",
+            "FileType": "h264",
+            "Month": month,
+            "Year": year,
+            "Channel": channel,
+        }
+        reply = self.request(MSG_CALENDAR, "OPSCalendar", OPSCalendar=query)
+        raw = (reply.get("OPSCalendar") or {}).get("Mask", 0)
+        try:
+            mask = int(str(raw), 0)
+        except ValueError:
+            raise DvripError("invalid recording calendar mask") from None
+        if not 0 <= mask < (1 << 31):
+            raise DvripError("invalid recording calendar mask")
+        return mask
+
+    def record_calendar(self, channel: int, year: int, month: int) -> list[int]:
+        """Return the days with recordings.
+
+        Some recorders count the calendar channels from 1, and nothing in the reply says so. When
+        the two readings differ, the list of recordings of one day tells which one is right.
+        """
+        valid = (1 << monthrange(year, month)[1]) - 1
+        mask = self._calendar_mask(channel, year, month) & valid
+        try:
+            shifted = self._calendar_mask(channel + 1, year, month) & valid
+        except CommandError:  # past the last channel: they are counted from 0
+            shifted = mask
+        if different := mask ^ shifted:
+            bit = different & -different
+            day = datetime(year, month, bit.bit_length())
+            recorded = bool(
+                self.recordings(channel, day, day.replace(hour=23, minute=59, second=59))
+            )
+            if recorded != bool(mask & bit):
+                mask = shifted
+        return [day for day in range(1, 32) if mask & (1 << (day - 1))]
+
     def recordings(self, channel: int, start: datetime, end: datetime) -> list[dict[str, Any]]:
         """List recordings; the device returns at most 64 of them at a time."""
         files: dict[str, dict[str, Any]] = {}
@@ -478,6 +597,32 @@ class DvripClient:
             begin = page[-1]["BeginTime"]
         return list(files.values())
 
+    def _download(self, body: Callable[[str], dict[str, Any]], channel: int = 0) -> Iterator[bytes]:
+        self.request(
+            MSG_PLAYBACK_CLAIM,
+            "OPPlayBack",
+            OPPlayBack=body("Claim"),
+            channel=channel,
+        )
+        self._send(
+            MSG_PLAYBACK,
+            self._body("OPPlayBack", OPPlayBack=body("DownloadStart")),
+            channel=channel,
+        )
+        while True:
+            packet = self._read_packet(timeout=DOWNLOAD_IDLE, idle_ok=True)
+            if packet is None:
+                raise DvripError("the device stopped responding")
+            if packet[0] == MSG_PLAYBACK_DATA:
+                if not packet[1]:
+                    return
+                yield packet[1]
+            elif packet and packet[0] == MSG_PLAYBACK + 1:
+                code = decode_json(packet[1]).get("Ret")
+                if code not in OK_CODES:
+                    raise CommandError("OPPlayBack", code)
+            self._keepalive_if_due()
+
     def download(self, item: dict[str, Any]) -> Iterator[bytes]:
         """Yield the content of a recording, as listed by `recordings`."""
 
@@ -495,19 +640,26 @@ class DvripClient:
                 },
             }
 
-        self.request(MSG_PLAYBACK_CLAIM, "OPPlayBack", OPPlayBack=body("Claim"))
-        self._send(MSG_PLAYBACK, self._body("OPPlayBack", OPPlayBack=body("DownloadStart")))
-        while True:
-            packet = self._read_packet()
-            if packet and packet[0] == MSG_PLAYBACK_DATA:
-                if not packet[1]:
-                    return
-                yield packet[1]
-            elif packet and packet[0] == MSG_PLAYBACK + 1:
-                code = decode_json(packet[1]).get("Ret")
-                if code not in OK_CODES:
-                    raise CommandError("OPPlayBack", code)
-            self._keepalive_if_due()
+        yield from self._download(body)
+
+    def download_range(self, channel: int, start: datetime, end: datetime) -> Iterator[bytes]:
+        parameter = {
+            "FileName": f"{channel + 1:02}_{start.strftime(TIME_FORMAT)}",
+            "PlayMode": "ByTime",
+            "StreamType": 0,
+            "TransMode": "TCP",
+            "Value": 0,
+        }
+
+        def body(action: str) -> dict[str, Any]:
+            return {
+                "Action": action,
+                "StartTime": start.strftime(TIME_FORMAT),
+                "EndTime": end.strftime(TIME_FORMAT),
+                "Parameter": parameter,
+            }
+
+        yield from self._download(body, channel)
 
     def get_detection(self) -> dict[str, Any]:
         return self.query(MSG_CONFIG_GET, "Detect")
@@ -556,6 +708,51 @@ class DvripClient:
                 self._read_packet(remaining, idle_ok=True)
         except DvripError:
             pass
+
+    def recording_thumbnail(self, channel: int, item: dict[str, Any]) -> bytes | None:
+        query = {
+            "Channel": channel,
+            "NumJpg": 1,
+            "Type": "*",
+            "StartTime": item["BeginTime"],
+            "EndTime": item["EndTime"],
+        }
+        self._send(MSG_THUMBNAIL, self._body("OPBreviaryPic", OPBreviaryPic=query))
+        parser = RecordingParser(pictures=True)
+        jpeg = None
+        binary_started = False
+        while True:
+            packet = self._read_packet()
+            if packet is None or packet[0] in UNSOLICITED:
+                continue
+            message, payload = packet
+            if message not in (MSG_THUMBNAIL + 1, MSG_THUMBNAIL_DATA):
+                raise DvripError("unexpected thumbnail reply")
+            if not payload:
+                if message != MSG_THUMBNAIL + 1:
+                    raise DvripError("unexpected thumbnail reply")
+                break
+            if not binary_started and payload.lstrip().startswith(b"{"):
+                reply = decode_json(payload)
+                code = reply.get("Ret")
+                if code == 109:
+                    return None
+                if code not in OK_CODES:
+                    raise CommandError("OPBreviaryPic", code)
+                continue
+            binary_started = True
+            for frame in parser.feed(payload):
+                if (
+                    frame.codec == "jpeg"
+                    and frame.data.startswith(b"\xff\xd8")
+                    and frame.data.endswith(b"\xff\xd9")
+                ):
+                    if message == MSG_THUMBNAIL_DATA:
+                        return frame.data
+                    jpeg = frame.data
+        if jpeg is not None:
+            return jpeg
+        raise DvripError("no JPEG in thumbnail reply")
 
     def snapshot(self, channel: int) -> bytes:
         self._send(MSG_SNAPSHOT, self._body("OPSNAP", OPSNAP={"Channel": channel}))

@@ -12,7 +12,7 @@ from homeassistant.helpers.typing import ConfigType
 
 from .client import BridgeAuthError, BridgeClient, BridgeError
 from .const import DOMAIN, PLATFORMS
-from .http import RecordingView
+from .http import RecordingView, ThumbnailView
 from .hub import BridgeConfigEntry, Hub
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -20,6 +20,7 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.http.register_view(RecordingView(hass))
+    hass.http.register_view(ThumbnailView(hass))
     return True
 
 

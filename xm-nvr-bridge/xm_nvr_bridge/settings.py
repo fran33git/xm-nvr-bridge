@@ -6,13 +6,25 @@ and the MQTT entities are both derived from it.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from .dvrip import CommandError, DvripClient
+from .dvrip import CommandError, DvripClient, DvripError
 
 OTHER = "other"  # a mode of the camera that is not among the options
+WRITE_ATTEMPTS = 10
+WRITE_INTERVAL = 0.5
+
+
+def verify_change(check: Callable[[], bool], description: str) -> None:
+    for attempt in range(WRITE_ATTEMPTS):
+        if check():
+            return
+        if attempt + 1 < WRITE_ATTEMPTS:
+            time.sleep(WRITE_INTERVAL)
+    raise DvripError(f"{description}: write was not stored")
 
 
 @dataclass(frozen=True)
@@ -124,6 +136,7 @@ def read_settings(client: DvripClient, channel: int) -> dict[str, Any]:
 def write_settings(client: DvripClient, channel: int, changes: dict[str, Any]) -> None:
     """Change some values and leave the others alone. Raise ValueError before any write."""
     pending: dict[str, Any] = {}
+    expected: dict[str, list[tuple[Setting, Any]]] = {}
     for name, value in changes.items():
         setting = SETTINGS[name]
         if setting.config not in pending:
@@ -136,8 +149,20 @@ def write_settings(client: DvripClient, channel: int, changes: dict[str, Any]) -
             holder[key] = setting.encode(value, holder[key])
         except ValueError as exc:
             raise ValueError(f"{name}: {exc}") from None
+        expected.setdefault(setting.config, []).append((setting, holder[key]))
     for config, data in pending.items():
         client.set_camera_setting(channel, config, data)
+    for config, fields in expected.items():
+
+        def confirmed(config: str = config, fields: list[tuple[Setting, Any]] = fields) -> bool:
+            current = client.camera_setting(channel, config)
+            return all(
+                (holder := setting.holder(current)) is not None
+                and holder[setting.path[-1]] == value
+                for setting, value in fields
+            )
+
+        verify_change(confirmed, f"{config}.[{channel}]")
 
 
 def payloads(values: dict[str, Any], names: Iterable[str] = SETTINGS) -> dict[str, str]:

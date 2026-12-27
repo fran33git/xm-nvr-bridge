@@ -19,8 +19,12 @@ username and the token as password.
 | `GET /api/storage` | disk size and period covered by the recordings |
 | `GET /api/motion` | detection settings of each camera |
 | `GET /api/recordings?cam=garden&date=2026-01-31` | recordings of one day; today if `date` is missing. `type` is `motion`, `regular`, `alarm` or `manual` |
+| `GET /api/recordings/calendar?cam=garden&month=2026-01` | days with recordings in one month |
+| `GET /api/recordings/timeline?cam=garden&date=2026-01-31` | recording segments throughout one day |
 | `GET /api/settings?cam=garden` | settings kept by the camera, with the allowed values |
 | `GET /recording/garden/20260131-154500.mp4` | a recording; its address is the `url` in the list above |
+| `GET /recording/garden/20260131-154500.mp4?end=20260131-154600` | the recording interval from the path timestamp to `end` |
+| `GET /thumbnail/garden/20260131-154500.jpg` | a native JPEG thumbnail of the recording starting at that time |
 | `GET /api/bridge` | version, cameras and RTSP account of the bridge |
 | `GET /api/state` | last known values, named like the [MQTT topics](mqtt.md) |
 | `GET /api/events` | the same values, then every change as it happens |
@@ -37,6 +41,30 @@ changed, but `other` cannot be written.
 Recordings are converted to MP4 without touching the video. Up to 24 MB the file is complete and
 accepts `Range`; longer ones are sent while they are downloaded. If the NVR stops halfway, the
 transfer ends with an error, never as a complete file. Two downloads at a time are allowed.
+
+Recording thumbnails use the NVR's native JPEG support and the recorder-local start time in
+`YYYYMMDD-HHMMSS` format. The endpoint returns `404` when there is no such recording or no image.
+The cache holds at most 32 positive and negative entries in total, evicting the least recently used.
+Images remain cached until evicted, while a missing image is retried after 60 seconds. Images are
+requested one at a time; if the NVR fails to answer, the request returns `502` and no other image is
+requested for 60 seconds.
+
+The optional `end=YYYYMMDD-HHMMSS` query downloads a time interval instead of one listed file. It
+must be after the start and no more than 24 hours later. Both timestamps use the NVR's recorder-local
+time. Interval downloads start at the latest keyframe at or before the requested start and stop
+before the first keyframe at or after the exclusive end, retaining complete GOPs. Their precision
+is therefore limited by the recording's GOP boundaries.
+
+`/api/recordings/calendar` requires `month=YYYY-MM` and answers with
+`{"cam": "garden", "month": "2026-01", "days": ["2026-01-03"]}`. The `days` list is empty when
+the month has no recordings.
+
+`/api/recordings/timeline` requires `date=YYYY-MM-DD` and answers with
+`{"cam": "garden", "date": "2026-01-02", "segments": [{"start": "2026-01-02T03:00:00", "end": "2026-01-02T03:01:00", "type": "regular"}]}`.
+The NVR supplies one flag for each of the day's 1440 minutes: bit 0 means regular recording and bit
+1 means motion recording, which takes precedence when both are set. Adjacent minutes of the same
+type are merged. Segment `end` timestamps are exclusive. The `segments` list is empty when the day
+has no recordings.
 
 The NVR overwrites its own log (the tested one keeps 2048 entries, about a day and a half with many
 logins). To keep more, save it regularly:

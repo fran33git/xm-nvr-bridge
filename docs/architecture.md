@@ -20,7 +20,7 @@ NVR ──34567──────┤ CameraStream ─▶ FFmpeg ─▶ MediaMTX 
 | Module | Responsibility |
 |---|---|
 | `config.py` | options from Home Assistant or the environment, validated into immutable objects |
-| `dvrip.py` | the protocol: packets, login, commands, video frames; knows nothing about the rest |
+| `dvrip.py` | the protocol: packets, login, commands, video frames, recording maps/calendars, by-name and by-time downloads, and native thumbnails; knows nothing about the rest |
 | `device.py` | who may log in and when: one login at a time, long pauses after a refusal |
 | `streams.py` | one thread per camera: frames from the NVR to the standard input of FFmpeg |
 | `mediamtx.py` | configuration of the RTSP server |
@@ -30,7 +30,7 @@ NVR ──34567──────┤ CameraStream ─▶ FFmpeg ─▶ MediaMTX 
 | `state.py` | last known values, and who wants to know about changes |
 | `events.py` | events of the NVR and status of the streams |
 | `controls.py` | periodic status of the NVR, commands from MQTT |
-| `recordings.py` | recordings to MP4 |
+| `recordings.py` | recording lookup and caching, GOP-trimmed interval downloads, and MP4 remuxing or streaming |
 | `mqtt.py`, `discovery.py` | MQTT connection, and the entities it creates |
 | `supervisor.py` | broker, token and discovery when running as a Home Assistant app |
 | `__main__.py` | starts everything, drops root, stops everything |
@@ -47,11 +47,12 @@ integration. Recordings go through a view of Home Assistant, so that the browser
 
 | File | Responsibility |
 |---|---|
-| `client.py` | HTTP client |
+| `client.py` | HTTP client, including recording calendar/timeline queries and thumbnail downloads |
 | `hub.py` | copy of the state, connection |
 | `config_flow.py` | discovery, manual setup, new token |
 | `settings.py` | entities that only exist on some cameras |
-| `media_source.py`, `http.py` | recordings: list and playback |
+| `media_source.py` | recording calendar with its 30-day fallback, file lists and native thumbnail metadata |
+| `http.py` | authenticated recording playback and thumbnail proxy views |
 
 ## Decisions
 

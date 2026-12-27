@@ -14,9 +14,10 @@ import queue
 import re
 import threading
 import time as clock
+from collections import OrderedDict
 from collections.abc import Callable, Generator
 from contextlib import closing
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -27,7 +28,7 @@ from .config import Config
 from .device import Device, LoginSuspended
 from .dvrip import TIME_FORMAT, CommandError, DvripClient, DvripError
 from .recordings import FILE_TIME, SHORT, Busy, Recordings
-from .settings import SETTINGS, read_settings, write_settings
+from .settings import SETTINGS, read_settings, verify_change, write_settings
 from .state import State
 from .streams import RTSP_PORT, grab_snapshot
 
@@ -42,6 +43,8 @@ HEARTBEAT = 15  # seconds between two empty lines in the stream of events
 MAX_PENDING_EVENTS = 1000
 PLAYER_TIMEOUT = 300  # a paused player stops reading
 SNAPSHOT_RETRY = 600.0  # after a refusal, use the video stream for this long
+THUMBNAILS = 32
+THUMBNAIL_RETRY = 60.0  # after a missing picture, or after no answer at all
 RECORDING_TYPES = {"M": "motion", "R": "regular", "A": "alarm", "H": "manual"}
 DETECTION_TYPES = (
     "MotionDetect",
@@ -93,6 +96,28 @@ def recording_type(file: object) -> str | None:
     return RECORDING_TYPES.get(match[1]) if match else None
 
 
+def timeline_segments(day: datetime, minutes: list[int]) -> list[dict[str, str]]:
+    if len(minutes) != 1440:
+        raise DvripError("invalid recording map length")
+    segments: list[dict[str, str]] = []
+    for minute, value in enumerate(minutes):
+        kind = "motion" if value & 2 else "regular" if value & 1 else None
+        start = day + timedelta(minutes=minute)
+        if kind is None:
+            continue
+        if segments and segments[-1]["type"] == kind and segments[-1]["end"] == start.isoformat():
+            segments[-1]["end"] = (start + timedelta(minutes=1)).isoformat()
+        else:
+            segments.append(
+                {
+                    "start": start.isoformat(),
+                    "end": (start + timedelta(minutes=1)).isoformat(),
+                    "type": kind,
+                }
+            )
+    return segments
+
+
 def _cell(value: Any) -> Any:
     """Spreadsheets run text that looks like a formula, and anyone can try to log in as `=...`.
 
@@ -123,6 +148,10 @@ class Api:
         self.files = Recordings(device)
         self.on_change: Callable[[], None] = lambda: None
         self._stream_snapshots: dict[str, float] = {}  # camera -> until when
+        self._thumbnails: OrderedDict[tuple[int, str], tuple[float, bytes | None]] = OrderedDict()
+        self._thumbnail_lock = threading.Lock()
+        self._thumbnail_fetch = threading.Lock()
+        self._thumbnails_paused = 0.0
 
     def _camera(self, name: object) -> Any:
         camera = self.config.camera(name)
@@ -229,19 +258,110 @@ class Api:
             for item in self.device.run(collect)
         ]
 
-    def recording(self, name: str, start: str) -> bytes | Generator[bytes]:
+    def calendar(self, query: dict[str, str]) -> dict[str, Any]:
+        camera = self._camera(query.get("cam"))
+        try:
+            month = datetime.strptime(query["month"], "%Y-%m")
+            if query["month"] != month.strftime("%Y-%m"):
+                raise ValueError
+        except (KeyError, ValueError):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "month must be YYYY-MM") from None
+
+        days = self.device.run(
+            lambda client: client.record_calendar(camera.index, month.year, month.month)
+        )
+        valid = []
+        for day in days:
+            try:
+                valid.append(date(month.year, month.month, day).isoformat())
+            except ValueError:
+                continue
+        return {"cam": camera.name, "month": month.strftime("%Y-%m"), "days": valid}
+
+    def timeline(self, query: dict[str, str]) -> dict[str, Any]:
+        camera = self._camera(query.get("cam"))
+        try:
+            day = datetime.strptime(query["date"], "%Y-%m-%d")
+            if query["date"] != day.strftime("%Y-%m-%d"):
+                raise ValueError
+        except (KeyError, ValueError):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "date must be YYYY-MM-DD") from None
+        minutes = self.device.run(lambda client: client.record_map(camera.index, day))
+        return {
+            "cam": camera.name,
+            "date": day.date().isoformat(),
+            "segments": timeline_segments(day, minutes),
+        }
+
+    def recording(self, name: str, start: str, end: str | None = None) -> bytes | Generator[bytes]:
         """Return a short recording in full, a long one in pieces."""
         camera = self._camera(name)
         try:
             moment = datetime.strptime(start, FILE_TIME)
         except ValueError:
             raise ApiError(HTTPStatus.NOT_FOUND, "not found") from None
+        if end is not None:
+            try:
+                finish = datetime.strptime(end, FILE_TIME)
+            except ValueError:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "end must be YYYYMMDD-HHMMSS") from None
+            if not moment < finish <= moment + timedelta(hours=24):
+                raise ApiError(
+                    HTTPStatus.BAD_REQUEST, "end must be after start and within 24 hours"
+                )
+            return self.files.stream_range(camera, moment, finish)
         item = self.files.find(camera, moment)
         if item is None:
             raise ApiError(HTTPStatus.NOT_FOUND, "no such recording")
         if (parse_hex(item.get("FileLength")) or 0) * 1024 <= SHORT:
             return self.files.cached(camera, item)
         return self.files.stream(item)
+
+    def thumbnail(self, name: str, start: str) -> bytes:
+        camera = self._camera(name)
+        try:
+            moment = datetime.strptime(start, FILE_TIME)
+        except ValueError:
+            raise ApiError(HTTPStatus.NOT_FOUND, "not found") from None
+        key = (camera.index, start)
+        if image := self._cached_thumbnail(key):
+            return image
+        # One at a time, in its own session: commands must not wait for an NVR that never answers.
+        with self._thumbnail_fetch:
+            if image := self._cached_thumbnail(key):
+                return image
+            if clock.monotonic() < self._thumbnails_paused:
+                raise ApiError(HTTPStatus.NOT_FOUND, "no thumbnail")
+            item = self.files.find(camera, moment)
+            if item is None:
+                raise ApiError(HTTPStatus.NOT_FOUND, "no such recording")
+            try:
+                with self.device.session() as client:
+                    image = client.recording_thumbnail(camera.index, item)
+            except LoginSuspended:
+                raise
+            except DvripError:
+                self._thumbnails_paused = clock.monotonic() + THUMBNAIL_RETRY
+                raise
+            with self._thumbnail_lock:
+                self._thumbnails[key] = (clock.monotonic() + THUMBNAIL_RETRY, image)
+                self._thumbnails.move_to_end(key)
+                while len(self._thumbnails) > THUMBNAILS:
+                    self._thumbnails.popitem(last=False)
+        if image is None:
+            raise ApiError(HTTPStatus.NOT_FOUND, "no thumbnail")
+        return image
+
+    def _cached_thumbnail(self, key: tuple[int, str]) -> bytes | None:
+        """Return None if the NVR must be asked."""
+        with self._thumbnail_lock:
+            cached = self._thumbnails.get(key)
+            if cached is None or (cached[1] is None and clock.monotonic() >= cached[0]):
+                return None
+            self._thumbnails.move_to_end(key)
+        if cached[1] is None:
+            raise ApiError(HTTPStatus.NOT_FOUND, "no thumbnail")
+        return cached[1]
 
     def motion(self) -> dict[str, Any]:
         detection = self.device.run(lambda client: client.get_detection())
@@ -277,6 +397,12 @@ class Api:
                 raise ApiError(HTTPStatus.NOT_FOUND, "not supported by this channel")
             settings["Enable"] = enable
             client.set_detection(kind, channels)
+
+            def confirmed() -> bool:
+                current = item_at(client.get_detection().get(kind), camera.index)
+                return isinstance(current, dict) and current.get("Enable") == enable
+
+            verify_change(confirmed, f"{kind}.[{camera.index}].Enable")
 
         self._change(change)
         return {"cam": camera.name, "type": kind, "enable": enable}
@@ -409,6 +535,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(routes[path]())
         queries: dict[str, Callable[[dict[str, str]], Any]] = {
             "/api/recordings": api.recordings,
+            "/api/recordings/calendar": api.calendar,
+            "/api/recordings/timeline": api.timeline,
             "/api/settings": api.settings,
             "/api/log": api.log,
         }
@@ -423,8 +551,10 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/snapshot/") and path.endswith(".jpg"):
             name = path.removeprefix("/snapshot/").removesuffix(".jpg")
             return self._reply(HTTPStatus.OK, "image/jpeg", api.snapshot(name))
+        if match := re.fullmatch(r"/thumbnail/([^/]+)/([^/]+)\.jpg", path):
+            return self._reply(HTTPStatus.OK, "image/jpeg", api.thumbnail(match[1], match[2]))
         if match := re.fullmatch(r"/recording/([^/]+)/([^/]+)\.mp4", path):
-            return self._recording(match[1], match[2])
+            return self._recording(match[1], match[2], query.get("end"))
         raise ApiError(HTTPStatus.NOT_FOUND, "not found")
 
     def _events(self) -> None:
@@ -453,8 +583,8 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             state.unsubscribe(listener)
 
-    def _recording(self, name: str, start: str) -> None:
-        content = self.server.api.recording(name, start)
+    def _recording(self, name: str, start: str, end: str | None) -> None:
+        content = self.server.api.recording(name, start, end)
         self.connection.settimeout(PLAYER_TIMEOUT)
         if isinstance(content, bytes):
             return self._file("video/mp4", content)

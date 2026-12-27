@@ -66,6 +66,15 @@ class BridgeClient:
         except (ClientError, TimeoutError) as exc:
             raise BridgeError(f"incomplete picture: {exc}") from exc
 
+    async def thumbnail(self, camera: str, name: str) -> bytes:
+        response = await self._request("GET", f"/thumbnail/{camera}/{name}.jpg")
+        try:
+            return await response.read()
+        except (ClientError, TimeoutError) as exc:
+            raise BridgeError(f"incomplete thumbnail: {exc}") from exc
+        finally:
+            response.close()
+
     async def recording(self, camera: str, name: str, headers: dict[str, str]) -> ClientResponse:
         """Return an open response: the caller must close it."""
         return await self._request(

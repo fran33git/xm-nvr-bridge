@@ -12,6 +12,10 @@ Set `log_level` to `debug` for more detail.
     `/api/info` shows the status reported by the NVR: `NoConnect` is a camera that does not answer,
     `NoConfig` an unused channel.
 
+**No cameras are detected**
+:   Purely analog/AHD devices can return empty channel-status fields. The bridge discovers their
+    cameras from `ChannelNum` in `SystemInfo`.
+
 **Cannot connect**
 :   The bridge must reach TCP port 34567 of the NVR. Check the firewall if the cameras are on their
     own VLAN.
@@ -37,3 +41,16 @@ Set `log_level` to `debug` for more detail.
 
 **No motion events**
 :   Check that motion detection is enabled for the channel, on the NVR or with `GET /api/motion`.
+
+**A recording has no thumbnail**
+:   Native recording thumbnails are optional, and support is intermittent on some firmware: after a
+    successful request, later requests can receive no thumbnail reply within 30 seconds while other
+    NVR operations remain responsive. Every recording media item carries a thumbnail URL. The
+    bridge returns `404` for a recording with no stored image, and the proxied request returns the
+    same status, so Home Assistant displays no preview while media browsing and playback remain
+    available. The bridge retries after 60 seconds.
+
+**The media browser shows every recent day**
+:   If the recording calendar is unavailable or returns invalid data, the integration shows all 30
+    recent days instead. Opening a day still queries its recording list. A successful but empty
+    calendar remains empty; it does not trigger this fallback.

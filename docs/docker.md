@@ -39,7 +39,7 @@ If you use Home Assistant in a container, set `API_TOKEN` and
 
 | Tag | Meaning |
 |---|---|
-| `0.9.0` | exactly this version |
+| `0.10.0` | exactly this version |
 | `0.9` | latest compatible version |
 | `latest` | latest version |
 
